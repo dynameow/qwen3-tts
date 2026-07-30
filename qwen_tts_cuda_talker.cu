@@ -244,6 +244,7 @@ typedef struct {
     float *tnorm, *rope_cos, *rope_sin;
     float *kcache,*vcache;                           /* [n_layers*kv_max*kv_dim] f32 */
     float *x,*xn,*q,*k,*v,*attn,*proj,*gate,*gu;     /* work buffers */
+    float *host_x;                                    /* host mirror of final residual s->x */
     int prec;   /* 0=bf16 1=int8 2=q4_0 */
     int *d_pos;                                      /* device position (graph-invariant) */
     cudaGraphExec_t exec; int cap_ready;             /* CUDA graph of the 28-layer step */
@@ -355,6 +356,7 @@ extern "C" void *qwen_cuda_talker_init(qwen_tts_ctx_t *ctx) {
     CK(cudaMalloc(&s->proj,H*sizeof(float))); CK(cudaMalloc(&s->gate,s->inter*sizeof(float)));
     CK(cudaMalloc(&s->gu,(size_t)2*s->inter*sizeof(float)));
     CK(cudaMalloc(&s->d_pos,sizeof(int)));
+    s->host_x=(float*)malloc((size_t)H*sizeof(float));
     fprintf(stderr,"CUDA talker: resident fused step ready (%d layers, hidden=%d, %s weights, CUDA graph)\n",L,H,s->prec==2?"q4_0":s->prec==1?"int8":"bf16");
     return s;
 }
@@ -409,6 +411,18 @@ extern "C" void qwen_cuda_talker_step(void *st, const float *embed, float *hidde
     CK(cudaGraphLaunch(s->exec, cudaStreamPerThread));
     CK(cudaStreamSynchronize(cudaStreamPerThread));
     CK(cudaMemcpy(hidden_out,s->xn,H*sizeof(float),cudaMemcpyDeviceToHost));
+    /* Mirror the final residual (pre-final-norm s->x) to host so the caller can keep
+     * ctx->dec_x consistent (the generation loop derives last_hidden = rms_norm(dec_x,
+     * talker_norm), which must equal hidden_out). Needed because the fused step builds
+     * the device KV directly and otherwise never touches the host dec_x. */
+    CK(cudaMemcpy(s->host_x,s->x,H*sizeof(float),cudaMemcpyDeviceToHost));
+}
+
+/* Host mirror of the last stepped token's residual (s->x). Used to refresh ctx->dec_x
+ * after a fused step so the prefill→decode handoff is correct across server requests. */
+extern "C" void qwen_cuda_talker_get_dec_x(void *state, float *out) {
+    cuda_talker_t *s=(cuda_talker_t*)state;
+    if (s && out) memcpy(out, s->host_x, (size_t)s->hidden*sizeof(float));
 }
 
 extern "C" void qwen_cuda_talker_upload_kv(void *state, qwen_tts_ctx_t *ctx, int prefill_len) {
@@ -932,6 +946,7 @@ extern "C" void qwen_cuda_talker_free(void *st) {
     cudaFree(s->tnorm);cudaFree(s->rope_cos);cudaFree(s->rope_sin);cudaFree(s->kcache);cudaFree(s->vcache);
     cudaFree(s->x);cudaFree(s->xn);cudaFree(s->q);cudaFree(s->k);cudaFree(s->v);
     cudaFree(s->attn);cudaFree(s->proj);cudaFree(s->gate);cudaFree(s->gu);cudaFree(s->d_pos);
+    free(s->host_x);
     if(s->cap_ready) cudaGraphExecDestroy(s->exec);
     free(s);
 }

@@ -1395,13 +1395,19 @@ int qwen_tts_generate(qwen_tts_ctx_t *ctx, const char *text, float **out_samples
         }
     }
 #ifdef QWEN_HAVE_CUDA
-    /* Fused GPU Talker: the CPU batched prefill populated the host bf16 KV; upload it to the
-     * device cache once so the fused decode steps (which read the device KV) see the prompt. */
+    /* Fused GPU Talker KV sync. The device KV is the source of truth in fused mode.
+     *  - delta_start == 0 (full CPU-batched prefill): host kv_cache_k/v is freshly
+     *    populated by qwen_talker_prefill → mirror it to the device once.
+     *  - delta_start > 0 (server delta-reuse path): the new tokens were stepped through
+     *    qwen_cuda_talker_step, which builds the device KV DIRECTLY (and skips the host
+     *    KV). The matching prefix [0,delta_start) is still valid on the device from the
+     *    previous request, so the device KV is ALREADY correct — do NOT upload_kv, or we
+     *    would clobber it with the stale host KV (request 1's text) and replay it. */
     {
         extern void *g_cuda_talker_state, *g_gpu_fused_owner;
         extern void qwen_cuda_talker_upload_kv(void *, qwen_tts_ctx_t *, int);
         if (g_cuda_talker_state && ctx == g_gpu_fused_owner &&
-            !(ctx->ml_steer && ctx->ml_steer_w_eff != 0.0f))
+            !(ctx->ml_steer && ctx->ml_steer_w_eff != 0.0f) && delta_start == 0)
             qwen_cuda_talker_upload_kv(g_cuda_talker_state, ctx, ctx->kv_len);
     }
 #endif
@@ -1410,7 +1416,7 @@ int qwen_tts_generate(qwen_tts_ctx_t *ctx, const char *text, float **out_samples
         extern void *g_metal_talker_state, *g_gpu_fused_owner;
         extern void qwen_metal_talker_upload_kv(void *, qwen_tts_ctx_t *, int);
         if (g_metal_talker_state && ctx == g_gpu_fused_owner &&
-            !(ctx->ml_steer && ctx->ml_steer_w_eff != 0.0f))
+            !(ctx->ml_steer && ctx->ml_steer_w_eff != 0.0f) && delta_start == 0)
             qwen_metal_talker_upload_kv(g_metal_talker_state, ctx, ctx->kv_len);
     }
 #endif

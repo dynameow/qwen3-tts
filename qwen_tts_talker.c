@@ -503,11 +503,13 @@ void *g_cuda_talker_batch_state = NULL;
 void *g_metal_talker_state = NULL;
 void *g_metal_talker_batch_state = NULL;   /* batched fused Talker step (server throughput) */
 extern void qwen_metal_talker_step(void *state, const float *embed, float *hidden_out, int pos);
+extern void qwen_metal_talker_get_dec_x(void *state, float *out);
 extern void qwen_metal_talker_batch_step(void *state, const float *embeds, const int *pos_arr, float *hidden_out);
 #endif
 #ifdef QWEN_HAVE_CUDA
 extern void qwen_cuda_talker_batch_step(void *state, const float *embeds, const int *pos_arr, float *hidden_out);
 extern void qwen_cuda_talker_step(void *state, const float *embed, float *hidden_out, int pos);
+extern void qwen_cuda_talker_get_dec_x(void *state, float *out);
 #endif
 
 int qwen_talker_step(qwen_tts_ctx_t *ctx, float *embed, float *hidden_out) {
@@ -523,6 +525,11 @@ int qwen_talker_step(qwen_tts_ctx_t *ctx, float *embed, float *hidden_out) {
     if (g_cuda_talker_state && ctx == g_gpu_fused_owner &&
         !(ctx->ml_steer && ctx->ml_steer_w_eff != 0.0f)) {
         qwen_cuda_talker_step(g_cuda_talker_state, embed, hidden_out, pos);
+        /* The fused step builds the device KV directly and skips the host kv_cache;
+         * refresh ctx->dec_x from the step's residual so the prefill→decode handoff
+         * (last_hidden = rms_norm(dec_x, talker_norm)) is correct on the next request
+         * (server delta-reuse path otherwise reads a stale dec_x from the prior call). */
+        qwen_cuda_talker_get_dec_x(g_cuda_talker_state, ctx->dec_x);
         ctx->kv_len = pos + 1;
         return 0;
     }
@@ -531,6 +538,7 @@ int qwen_talker_step(qwen_tts_ctx_t *ctx, float *embed, float *hidden_out) {
     if (g_metal_talker_state && ctx == g_gpu_fused_owner &&
         !(ctx->ml_steer && ctx->ml_steer_w_eff != 0.0f)) {
         qwen_metal_talker_step(g_metal_talker_state, embed, hidden_out, pos);
+        qwen_metal_talker_get_dec_x(g_metal_talker_state, ctx->dec_x);
         ctx->kv_len = pos + 1;
         return 0;
     }
