@@ -166,10 +166,58 @@ static void send_error(int fd, int status, const char *msg) {
 
 /* ── Streaming response (chunked transfer encoding) ──────────────── */
 
+/* Streaming startup-pause fix: buffer the first N ms of audio before the first
+ * HTTP chunk, so the client player starts with a full buffer instead of
+ * underflowing/stuttering at the very start (the usual cost of a tiny first
+ * chunk). Tunable via QWEN_STREAM_PRIME_MS (default 800ms). 0 disables priming
+ * (old behaviour: every chunk flushed the moment it is decoded). */
+typedef struct {
+    float *buf;   /* accumulation buffer while we wait to reach `target` samples */
+    int    len;   /* samples currently buffered */
+    int    cap;   /* capacity of buf */
+    int    primed;/* 1 once we've flushed the prime buffer and switched to pass-through */
+    int    target;/* samples to buffer before the first flush (0 = disabled) */
+} stream_prime_t;
+
+/* Resolve the prime target (in samples) once, from QWEN_STREAM_PRIME_MS. */
+static int g_stream_prime_samples = -1;
+static int stream_prime_target(void) {
+    if (g_stream_prime_samples < 0) {
+        long ms = 800;  /* ear-tuned default: enough to cover the cold-start + first chunk */
+        const char *e = getenv("QWEN_STREAM_PRIME_MS");
+        if (e && *e) { long v = atol(e); if (v >= 0) ms = v; }
+        g_stream_prime_samples = (int)((ms * QWEN_TTS_SAMPLE_RATE) / 1000);
+    }
+    return g_stream_prime_samples;
+}
+
+/* Feed one decoded chunk into the prime buffer. Returns:
+ *   0 -> still buffering (emit nothing yet)
+ *   1 -> pass `samples`/`n` straight through (priming off, done, or OOM)
+ *   2 -> emit the accumulated prime buffer (caller reads p->buf/p->len, then
+ *        calls stream_prime_done). Fires exactly once, when `target` is reached. */
+static int stream_prime_feed(stream_prime_t *p, const float *samples, int n) {
+    if (p->primed || p->target <= 0) return 1;
+    if (p->len + n > p->cap) {
+        int newcap = p->len + n + 8192;
+        float *nb = (float *)realloc(p->buf, (size_t)newcap * sizeof(float));
+        if (!nb) return 1;  /* OOM: never starve the client — pass through */
+        p->buf = nb; p->cap = newcap;
+    }
+    memcpy(p->buf + p->len, samples, (size_t)n * sizeof(float));
+    p->len += n;
+    if (p->len >= p->target) { p->primed = 1; return 2; }
+    return 0;
+}
+static void stream_prime_done(stream_prime_t *p) {
+    free(p->buf); p->buf = NULL; p->cap = p->len = 0;
+}
+
 typedef struct {
     int fd;
     int total_samples;
     float volume;   /* per-chunk gain (emotion/volume); 1.0 = no-op */
+    stream_prime_t prime;
 } stream_http_state_t;
 
 static void send_chunked_header(int fd) {
@@ -186,26 +234,36 @@ static void send_chunked_header(int fd) {
     write(fd, header, strlen(header));
 }
 
-static int stream_http_callback(const float *samples, int n_samples, void *userdata) {
-    stream_http_state_t *st = (stream_http_state_t *)userdata;
+/* Convert float PCM to s16le and send as one HTTP chunk (applying per-chunk gain). */
+static void stream_http_emit(stream_http_state_t *st, const float *samples, int n) {
+    if (n <= 0) return;
     float g = st->volume;
-    /* Convert float to s16le (applying the emotion/volume gain per chunk) */
-    int16_t *pcm = (int16_t *)malloc(n_samples * sizeof(int16_t));
-    for (int i = 0; i < n_samples; i++) {
+    int16_t *pcm = (int16_t *)malloc((size_t)n * sizeof(int16_t));
+    if (!pcm) return;
+    for (int i = 0; i < n; i++) {
         float s = samples[i] * g;
         if (s < -1.0f) s = -1.0f;
         if (s > 1.0f) s = 1.0f;
         pcm[i] = (int16_t)(s * 32767);
     }
-    /* Send as HTTP chunk: hex_size\r\n + data + \r\n */
-    int data_len = n_samples * 2;
+    int data_len = n * 2;
     char chunk_header[32];
     int chlen = snprintf(chunk_header, sizeof(chunk_header), "%x\r\n", data_len);
     write(st->fd, chunk_header, chlen);
     write(st->fd, pcm, data_len);
     write(st->fd, "\r\n", 2);
     free(pcm);
-    st->total_samples += n_samples;
+    st->total_samples += n;
+}
+
+static int stream_http_callback(const float *samples, int n_samples, void *userdata) {
+    stream_http_state_t *st = (stream_http_state_t *)userdata;
+    int a = stream_prime_feed(&st->prime, samples, n_samples);
+    if (a == 0) return 0;  /* still buffering the prime window */
+    const float *out = (a == 2) ? st->prime.buf : samples;
+    int n = (a == 2) ? st->prime.len : n_samples;
+    stream_http_emit(st, out, n);
+    if (a == 2) stream_prime_done(&st->prime);
     return 0;
 }
 
@@ -521,6 +579,7 @@ static void handle_tts_stream(qwen_tts_ctx_t *ctx, int fd, const char *body) {
 
     /* Set up streaming (emotion steering is already set on ctx; volume applied per chunk) */
     stream_http_state_t state = { .fd = fd, .total_samples = 0, .volume = volume };
+    state.prime.target = stream_prime_target();
     ctx->stream = 1;
     /* Per-request chunk size (idea from PR #17). The default stays 10 frames
      * (0.8s): with the exact stateful conv decoder a chunk boundary no longer
@@ -561,7 +620,11 @@ static void handle_tts_stream(qwen_tts_ctx_t *ctx, int fd, const char *body) {
     free(text);
     }
 
-    /* Terminate chunked encoding */
+    /* Flush any remaining prime buffer (utterance shorter than the prime window),
+     * then terminate chunked encoding. */
+    if (!state.prime.primed && state.prime.len > 0)
+        stream_http_emit(&state, state.prime.buf, state.prime.len);
+    stream_prime_done(&state.prime);
     send_chunked_end(fd);
 
     /* Clean up streaming state */
@@ -804,6 +867,7 @@ typedef struct batch_job {
     char *body;            /* owned (JOB_SINGLE: re-parsed on scheduler ctx) */
     qwen_batch_req_t req;  /* JOB_BATCH: req.text aliases ->text */
     struct batch_job *next;
+    stream_prime_t prime;  /* streaming startup-pause prime buffer (batched mode) */
 } batch_job_t;
 
 typedef struct {
@@ -955,6 +1019,7 @@ static void *reader_main(void *arg) {
             int is_stream = (strcmp(path, "/v1/tts/stream") == 0);
             batch_job_t *j = (batch_job_t *)calloc(1, sizeof(batch_job_t));
             j->fd = fd;
+            j->prime.target = stream_prime_target();
             int needs_single = 0;
             char *text = parse_batch_req(ra->ctx, ra->def_speaker_id, ra->def_language_id, body, &j->req, &needs_single);
             if (!text) { send_error(fd, 400, "missing, empty, or oversized 'text' (max 8192 chars)"); close(fd); free(j); free(buf); continue; }
@@ -1017,8 +1082,13 @@ static void sink_on_chunk(void *ud, void *tag, float *samples, int n_samples) {
     (void)ud;
     batch_job_t *j = (batch_job_t *)tag;
     if (n_samples <= 0 || !samples) return;
+    int a = stream_prime_feed(&j->prime, samples, n_samples);
+    if (a == 0) return;  /* still buffering the prime window */
+    const float *out = (a == 2) ? j->prime.buf : samples;
+    int n = (a == 2) ? j->prime.len : n_samples;
     if (!j->header_sent) { send_chunked_header(j->fd); j->header_sent = 1; }
-    send_pcm_chunk(j->fd, samples, n_samples);
+    send_pcm_chunk(j->fd, out, n);
+    if (a == 2) stream_prime_done(&j->prime);
 }
 
 /* on_done: finish this request + close its connection. Streaming → chunked end;
@@ -1028,6 +1098,10 @@ static void sink_on_done(void *ud, void *tag, float *samples, int n_samples) {
     batch_job_t *j = (batch_job_t *)tag;
     if (j->is_stream) {
         if (!j->header_sent) { send_chunked_header(j->fd); j->header_sent = 1; }
+        /* Flush any remaining prime buffer (audio shorter than the prime window). */
+        if (!j->prime.primed && j->prime.len > 0)
+            send_pcm_chunk(j->fd, j->prime.buf, j->prime.len);
+        stream_prime_done(&j->prime);
         send_chunked_end(j->fd);
     } else {
         respond_wav(j->fd, samples, n_samples);
