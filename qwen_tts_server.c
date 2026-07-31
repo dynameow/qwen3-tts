@@ -183,7 +183,7 @@ typedef struct {
 static int g_stream_prime_samples = -1;
 static int stream_prime_target(void) {
     if (g_stream_prime_samples < 0) {
-        long ms = 800;  /* ear-tuned default: enough to cover the cold-start + first chunk */
+        long ms = 0;  /* default off (old behaviour); opt in via QWEN_STREAM_PRIME_MS */
         const char *e = getenv("QWEN_STREAM_PRIME_MS");
         if (e && *e) { long v = atol(e); if (v >= 0) ms = v; }
         g_stream_prime_samples = (int)((ms * QWEN_TTS_SAMPLE_RATE) / 1000);
